@@ -1,5 +1,6 @@
 /* DSR+ app shell: keeps the interface available when the network is unavailable. */
-var CACHE_NAME = 'dsr-web-v27-independent-json-backup';
+var CACHE_PREFIX = 'dsr-web:' + self.registration.scope + ':';
+var CACHE_NAME = CACHE_PREFIX + 'v28-scoped-offline-cache';
 var APP_SHELL = [
   './',
   './index.html',
@@ -16,6 +17,10 @@ var APP_SHELL = [
   './assets/DSR_Offline.png'
 ];
 
+var SHELL_URLS = new Set(APP_SHELL.map(function (path) {
+  return new URL(path, self.registration.scope).href;
+}));
+
 self.addEventListener('install', function (event) {
   event.waitUntil(caches.open(CACHE_NAME).then(function (cache) {
     return cache.addAll(APP_SHELL);
@@ -24,7 +29,9 @@ self.addEventListener('install', function (event) {
 
 self.addEventListener('activate', function (event) {
   event.waitUntil(caches.keys().then(function (names) {
-    return Promise.all(names.filter(function (name) { return name !== CACHE_NAME; }).map(function (name) {
+    return Promise.all(names.filter(function (name) {
+      return name.indexOf(CACHE_PREFIX) === 0 && name !== CACHE_NAME;
+    }).map(function (name) {
       return caches.delete(name);
     }));
   }).then(function () { return self.clients.claim(); }));
@@ -34,23 +41,27 @@ self.addEventListener('fetch', function (event) {
   var request = event.request;
   var requestUrl = new URL(request.url);
   if (request.method !== 'GET' || requestUrl.origin !== self.location.origin) return;
+  var isNavigation = request.mode === 'navigate';
+  var scope = new URL(self.registration.scope);
+  var indexUrl = new URL('./index.html', scope);
+  var isHome = isNavigation && (requestUrl.pathname === scope.pathname ||
+    requestUrl.pathname === indexUrl.pathname);
+  var cacheKey = isHome ? indexUrl.href : request.url;
+  // Do not intercept or store unrelated pages, requests, or user data.
+  if (!isHome && (isNavigation || !SHELL_URLS.has(cacheKey))) return;
 
-  if (request.mode === 'navigate') {
-    event.respondWith(fetch(request).then(function (response) {
-      var copy = response.clone();
-      caches.open(CACHE_NAME).then(function (cache) { cache.put('./index.html', copy); });
-      return response;
-    }).catch(function () { return caches.match('./index.html'); }));
-    return;
-  }
-
-  // Prefer the installed files so an app update is visible immediately. The
-  // cached copy is used only when the network/local server request fails.
   event.respondWith(fetch(request).then(function (response) {
-    if (response && response.ok) {
-      var copy = response.clone();
-      caches.open(CACHE_NAME).then(function (cache) { cache.put(request, copy); });
-    }
-    return response;
-  }).catch(function () { return caches.match(request); }));
+    if (!response.ok || response.redirected) return response;
+    var copy = response.clone();
+    // Cache failures must not turn a successful network response into an error.
+    return caches.open(CACHE_NAME).then(function (cache) {
+      return cache.put(cacheKey, copy);
+    }).catch(function () {}).then(function () { return response; });
+  }, function () {
+    return caches.open(CACHE_NAME).then(function (cache) {
+      return cache.match(cacheKey);
+    }).then(function (cached) {
+      return cached || Response.error();
+    });
+  }));
 });
