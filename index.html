@@ -2525,9 +2525,10 @@ function renderAllocRow(sp, idx, profitBase, projId) {
   const amount = storedSplitGross(sp); // gross partner share before VAT/WHT
   const whtRate = sp.partner_wht_rate ?? 3;
   const { vatEnabled, vatRate } = resolvePartnerVat(sp);
-  const vatAmt = vatEnabled ? roundHU(amount * vatRate / 100) : 0;
-  const whtAmt = roundHU(amount * whtRate / 100);
-  const netAmt = roundHU(amount + vatAmt - whtAmt);
+  const frozen = isFrozenSplit(sp);
+  const vatAmt = frozen && sp.partner_vat_amount != null ? Number(sp.partner_vat_amount) : (vatEnabled ? roundHU(amount * vatRate / 100) : 0);
+  const whtAmt = frozen && sp.partner_wht_amount != null ? Number(sp.partner_wht_amount) : roundHU(amount * whtRate / 100);
+  const netAmt = frozen && sp.partner_net_amount != null ? Number(sp.partner_net_amount) : roundHU(amount + vatAmt - whtAmt);
   const color = PIE_COLORS[idx % PIE_COLORS.length];
   const isLocked = isFrozenSplit(sp);
   const sliderHtml = `<input type="range" min="0" max="100" step="0.0001" value="${pct}" data-alloc-slider="${sp.__backendId}" class="dsr-alloc-slider w-full cursor-pointer" style="accent-color:${color}" ${isLocked ? 'disabled' : ''} oninput="onAllocSlideDraft('${sp.__backendId}',${profitBase},${whtRate},${vatEnabled},${vatRate},this.value)">`;
