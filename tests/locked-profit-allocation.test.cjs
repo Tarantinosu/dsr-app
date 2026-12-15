@@ -13,6 +13,15 @@ const getQuotation=()=>({}),getPartnerSplits=()=>rows,calcProfitBase=()=>profit,
 const window={dataSdk:{update:async r=>{writes.push(r.__backendId);rows=rows.map(s=>s.__backendId===r.__backendId?r:s);return {isOk:true}}}};
 const make=(id,amount,pct,locked,paid=false)=>({__backendId:id,partner_share_type:'percent',partner_share_value:pct,partner_amount:amount,share_locked:locked,partner_paid:paid,partner_wht_rate:3,partner_wht_amount:roundHU(amount*.03),partner_net_amount:roundHU(amount*.97)});
 return async function(){
+ rows=[make('a',100,100/3,true),make('b',100,100/3,true),make('c',100,100/3,false)];
+ const frozenSnapshots=JSON.stringify(rows.slice(0,2));
+ profit=280;await cascadePartnerSplits('p',true);
+ assert.deepEqual(rows.map(r=>r.partner_amount),[100,100,80]);
+ assert.equal(JSON.stringify(rows.slice(0,2)),frozenSnapshots);
+ assert.deepEqual(writes,['c']);
+ profit=300;await cascadePartnerSplits('p',true);
+ assert.deepEqual(rows.map(r=>r.partner_amount),[100,100,100]);
+ writes=[];
  rows=[make('a',50000,50,true),make('b',30000,30,false),make('c',20000,20,false)];
  const snapshot=JSON.stringify(rows[0]);
  profit=90000;await cascadePartnerSplits('p',true);
