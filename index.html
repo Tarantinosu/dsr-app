@@ -2295,7 +2295,7 @@ async function cascadePartnerSplits(projId, usePrimaryWriter) {
     const i = variable.indexOf(sp);
     const gross = i<0 ? roundHU(Number(sp.partner_share_value)||0) :
       hasFrozen ? amounts[i] : roundHU(Math.max(0,profitBase)*(Number(sp.partner_share_value)||0)/100);
-    const pct = hasFrozen && i>=0 ? (profitBase>0?roundPct(gross/profitBase*100):0) : sp.partner_share_value;
+    const pct = hasFrozen && i>=0 && variableGross>0 ? roundPct(gross/profitBase*100) : sp.partner_share_value;
     const next = _buildSplitUpdate(sp,pct,profitBase,gross);
     const result = await writer.call(window.dataSdk,next);
     if (!result || !result.isOk) { showToast('คำนวณส่วนแบ่งใหม่ไม่สำเร็จ กรุณาตรวจสอบก่อนบันทึก','error'); return result; }
