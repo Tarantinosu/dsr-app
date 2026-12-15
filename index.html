@@ -2249,28 +2249,58 @@ async function cascadeInstallments(projId, grandTotal, usePrimaryWriter) {
   }
 }
 
+// Locked/paid records are financial snapshots; never rewrite them on a profit change.
+function isFrozenSplit(sp) { return !!(sp.share_locked || sp.partner_paid); }
+function storedSplitGross(sp) {
+  const amount = Number(sp.partner_amount);
+  if (sp.partner_amount != null && Number.isFinite(amount)) return roundHU(amount);
+  if (sp.partner_share_type === 'fixed') return roundHU(Number(sp.partner_share_value)||0);
+  return roundHU((Number(sp.partner_net_amount)||0)+(Number(sp.partner_wht_amount)||0)-(Number(sp.partner_vat_amount)||0));
+}
+function frozenGross(splits) {
+  return roundHU(splits.filter(isFrozenSplit).reduce((sum,sp)=>sum+storedSplitGross(sp),0));
+}
+function effectiveSplitPct(sp, profitBase) {
+  return profitBase > 0 ? roundPct(storedSplitGross(sp)/profitBase*100) : 0;
+}
+function availableSplitGross(splits, profitBase) {
+  return Math.max(0,roundHU(profitBase-frozenGross(splits)));
+}
+// Allocate integer satang, with the last row receiving the remaining satang.
+function allocateSplitGross(rows, gross, equal) {
+  const cents = Math.max(0, Math.round(gross*100));
+  const weights = rows.map(sp=>equal?1:Math.max(0,Number(sp.partner_share_value)||0));
+  const total = weights.reduce((a,b)=>a+b,0);
+  let used=0;
+  return rows.map((sp,i)=>{
+    const share = i===rows.length-1 ? cents-used : Math.min(cents-used,Math.round(cents*(total?weights[i]/total:1/rows.length)));
+    used+=share;
+    return share/100;
+  });
+}
 async function cascadePartnerSplits(projId, usePrimaryWriter) {
   const q = getQuotation(projId);
   const splits = getPartnerSplits(projId);
-  if (!q || splits.length === 0) return;
+  if (!q || !splits.length) return;
   const profitBase = calcProfitBase(projId);
-  for (const sp of splits) {
-    if (sp.partner_paid) continue;
-    let partnerAmt = sp.partner_share_type === 'percent'
-      ? roundHU(profitBase * (sp.partner_share_value||0) / 100)
-      : roundHU(sp.partner_share_value || 0);
-    const whtRate = sp.partner_wht_rate ?? 3;
-    const { vatEnabled, vatRate } = resolvePartnerVat(sp);
-    const vatAmt = vatEnabled ? roundHU(partnerAmt * vatRate / 100) : 0;
-    const whtAmt = roundHU(partnerAmt * whtRate / 100);
-    var writer = usePrimaryWriter ? window.dataSdk.update : (window.dataSdk.updateLocal || window.dataSdk.update);
-    await writer.call(window.dataSdk, Object.assign({}, sp, {
-      partner_amount: partnerAmt,
-      partner_vat_enabled: vatEnabled, partner_vat_rate: vatRate, partner_vat_amount: vatAmt,
-      partner_wht_amount: whtAmt,
-      partner_net_amount: roundHU(partnerAmt + vatAmt - whtAmt)
-    }));
+  const open = splits.filter(sp=>!isFrozenSplit(sp));
+  const hasFrozen = splits.some(isFrozenSplit);
+  const variable = open.filter(sp=>sp.partner_share_type==='percent');
+  const fixed = open.filter(sp=>sp.partner_share_type!=='percent');
+  const fixedGross = fixed.reduce((sum,sp)=>sum+Math.max(0,Number(sp.partner_share_value)||0),0);
+  const variableGross = Math.max(0,roundHU(availableSplitGross(splits,profitBase)-fixedGross));
+  const amounts = hasFrozen ? allocateSplitGross(variable,variableGross,false) : [];
+  const writer = usePrimaryWriter ? window.dataSdk.update : (window.dataSdk.updateLocal || window.dataSdk.update);
+  for (const sp of open) {
+    const i = variable.indexOf(sp);
+    const gross = i<0 ? roundHU(Number(sp.partner_share_value)||0) :
+      hasFrozen ? amounts[i] : roundHU(Math.max(0,profitBase)*(Number(sp.partner_share_value)||0)/100);
+    const pct = hasFrozen && i>=0 && variableGross>0 ? roundPct(gross/profitBase*100) : sp.partner_share_value;
+    const next = _buildSplitUpdate(sp,pct,profitBase,gross);
+    const result = await writer.call(window.dataSdk,next);
+    if (!result || !result.isOk) { showToast('คำนวณส่วนแบ่งใหม่ไม่สำเร็จ กรุณาตรวจสอบก่อนบันทึก','error'); return result; }
   }
+  return {isOk:true};
 }
 
 // ===== INSTALLMENTS =====
@@ -2456,24 +2486,27 @@ function renderPieAllocPanel(projId, profitBase, splits) {
   const partners = getProfiles('partner');
   const usedNames = splits.map(function(s) { return s.partner_name; });
   const available = partners.filter(function(p) { return !usedNames.includes(p.name); });
-  const totalPct = splits.reduce(function(s,sp) { return s + (sp.partner_share_value||0); }, 0);
+  const totalGross = roundHU(splits.reduce((s,sp)=>s+storedSplitGross(sp),0));
+  const totalPct = profitBase > 0 ? totalGross/profitBase*100 : 0;
   const remaining = roundHU(100 - totalPct);
+  const shortfall = roundHU(profitBase-totalGross);
 
   return '<div class="bg-slate-900 border border-slate-800 rounded-xl p-4">' +
     '<div class="flex items-center justify-between mb-4">' +
-    '<div><div class="text-sm font-semibold text-white">แบ่งส่วนกำไร</div><div class="text-xs text-slate-500">กดปลดล็อก → กรอกให้เสร็จ → กดบันทึกสัดส่วน (รวมต้องเท่ากับ 100%)</div></div>' +
+    '<div><div class="text-sm font-semibold text-white">แบ่งส่วนกำไร</div><div class="text-xs text-slate-500">ล็อกยอดเงินไว้ · ค่าใช้จ่ายทั่วไปปรับเฉพาะส่วนที่ยังไม่ล็อก</div></div>' +
     '<div class="flex items-center gap-3">' +
-    (splits.filter(s => !s.share_locked).length > 1 ? '<button class="px-2 py-1 bg-slate-700 hover:bg-slate-600 text-slate-300 rounded text-xs flex items-center gap-1" onclick="equalizeUnlocked(\'' + projId + '\',' + profitBase + ')" title="แบ่งที่ยังไม่ล้อคให้เท่ากัน"><i data-lucide=\"equal\" class=\"w-3 h-3\"></i> เฉลี่ย</button>' : '') +
+    (splits.filter(s => !isFrozenSplit(s)).length > 1 ? '<button class="px-2 py-1 bg-slate-700 hover:bg-slate-600 text-slate-300 rounded text-xs flex items-center gap-1" onclick="equalizeUnlocked(\'' + projId + '\',' + profitBase + ')" title="แบ่งที่ยังไม่ล้อคให้เท่ากัน"><i data-lucide=\"equal\" class=\"w-3 h-3\"></i> เฉลี่ย</button>' : '') +
     '<div class="text-right"><div class="text-xs text-slate-500">ใช้ไปแล้ว</div><div class="mono text-sm font-bold ' + (Math.abs(totalPct-100)<0.01 ? 'text-emerald-400' : totalPct>100 ? 'text-red-400' : 'text-amber-400') + '">' + roundHU(totalPct) + '%</div></div>' +
     '<div class="text-right"><div class="text-xs text-slate-500">คงเหลือ</div><div class="mono text-sm font-bold ' + (remaining < 0 ? 'text-red-400' : remaining === 0 ? 'text-emerald-400' : 'text-slate-300') + '">' + remaining + '%</div></div>' +
     '</div></div>' +
     '<div class="flex rounded-lg overflow-hidden h-5 mb-4 bg-slate-800">' +
     splits.map(function(sp,i) {
-      const pct = roundPct(sp.partner_share_value || 0);
-      return pct > 0 ? '<div style="width:' + pct + '%;background:' + PIE_COLORS[i%PIE_COLORS.length] + '" title="' + esc(sp.partner_name) + ': ' + pct + '%" class="flex items-center justify-center text-white">' + (pct >= 8 ? '<span class="text-xs font-bold">' + pct + '%</span>' : '') + '</div>' : '';
+      const pct = effectiveSplitPct(sp,profitBase);
+      return pct > 0 ? '<div style="width:' + pct + '%;background:' + PIE_COLORS[i%PIE_COLORS.length] + '" title="' + esc(sp.partner_name) + ': ' + pct + '%" class="flex items-center justify-center text-white">' + (pct >= 8 ? '<span class="text-xs font-bold truncate">' + roundHU(pct) + '%</span>' : '') + '</div>' : '';
     }).join('') +
     (remaining > 0 ? '<div style="width:' + remaining + '%" class="bg-slate-700 flex items-center justify-center">' + (remaining >= 8 ? '<span class="text-xs text-slate-500">' + remaining + '%</span>' : '') + '</div>' : '') +
     '</div>' +
+    (shortfall < 0 ? '<div class="text-xs text-red-400 mb-3">ยอดส่วนแบ่งเกินกำไร '+fmt(-shortfall)+' บาท · กรุณาปลดล็อกเพื่อปรับยอด</div>' : shortfall > 0 ? '<div class="text-xs text-amber-400 mb-3">กำไรยังไม่ได้แบ่ง '+fmt(shortfall)+' บาท</div>' : '') +
     '<div class="space-y-2 mb-4">' +
     (splits.length === 0 ? '<p class="text-xs text-slate-600 text-center py-2">ยังไม่มีพาร์ทเนอร์</p>' :
       splits.map(function(sp,i) { return renderAllocRow(sp, i, profitBase, projId); }).join('')) +
@@ -2483,20 +2516,21 @@ function renderPieAllocPanel(projId, profitBase, splits) {
       '<select id="new-partner-sel-' + projId + '" class="flex-1 px-3 py-2 bg-slate-800 border border-slate-700 rounded-lg text-xs text-white"><option value="">+ เลือกพาร์ทเนอร์</option>' + available.map(function(p) { return '<option value="' + esc(p.name) + '" data-wht="' + (p.default_wht ?? 3) + '">' + esc(p.name) + '</option>'; }).join('') + '</select>' +
       '<button class="px-3 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-lg text-xs flex items-center gap-1 flex-shrink-0" onclick="addPartnerToPie(\'' + projId + '\',' + profitBase + ')"><i data-lucide="user-plus" class="w-3 h-3"></i> เพิ่ม</button>' +
       '</div>' : '') +
-    (Math.abs(totalPct-100) < 0.01 && splits.length > 0 ? '<div class="mt-3 pt-3 border-t border-slate-800 flex items-center gap-2 text-xs text-emerald-400"><i data-lucide="check-circle" class="w-3 h-3"></i> ครบ 100%</div>' : '') +
+    (shortfall === 0 && profitBase > 0 && splits.length > 0 ? '<div class="mt-3 pt-3 border-t border-slate-800 flex items-center gap-2 text-xs text-emerald-400"><i data-lucide="check-circle" class="w-3 h-3"></i> ครบ 100%</div>' : '') +
     '</div>';
 }
 
 function renderAllocRow(sp, idx, profitBase, projId) {
-  const pct = sp.partner_share_value || 0;
-  const amount = roundHU(profitBase * pct / 100); // gross partner share before VAT/WHT
+  const pct = isFrozenSplit(sp) ? (sp.partner_share_value || 0) : effectiveSplitPct(sp,profitBase);
+  const amount = storedSplitGross(sp); // gross partner share before VAT/WHT
   const whtRate = sp.partner_wht_rate ?? 3;
   const { vatEnabled, vatRate } = resolvePartnerVat(sp);
-  const vatAmt = vatEnabled ? roundHU(amount * vatRate / 100) : 0;
-  const whtAmt = roundHU(amount * whtRate / 100);
-  const netAmt = roundHU(amount + vatAmt - whtAmt);
+  const frozen = isFrozenSplit(sp);
+  const vatAmt = frozen && sp.partner_vat_amount != null ? Number(sp.partner_vat_amount) : (vatEnabled ? roundHU(amount * vatRate / 100) : 0);
+  const whtAmt = frozen && sp.partner_wht_amount != null ? Number(sp.partner_wht_amount) : roundHU(amount * whtRate / 100);
+  const netAmt = frozen && sp.partner_net_amount != null ? Number(sp.partner_net_amount) : roundHU(amount + vatAmt - whtAmt);
   const color = PIE_COLORS[idx % PIE_COLORS.length];
-  const isLocked = sp.share_locked || false;
+  const isLocked = isFrozenSplit(sp);
   const sliderHtml = `<input type="range" min="0" max="100" step="0.0001" value="${pct}" data-alloc-slider="${sp.__backendId}" class="dsr-alloc-slider w-full cursor-pointer" style="accent-color:${color}" ${isLocked ? 'disabled' : ''} oninput="onAllocSlideDraft('${sp.__backendId}',${profitBase},${whtRate},${vatEnabled},${vatRate},this.value)">`;
   const vatBadge = vatEnabled ? `<span class="text-[10px] text-sky-400 bg-sky-900/40 px-1 rounded">VAT ${vatRate}%</span>` : '';
   const vatLine = vatEnabled ? `<div class="text-xs mono text-sky-400">+${fmt(vatAmt)} VAT</div>` : '';
@@ -2506,13 +2540,13 @@ function renderAllocRow(sp, idx, profitBase, projId) {
       <div class="min-w-0 flex-1 md:w-24 md:flex-none"><div class="text-xs font-medium text-white truncate">${esc(sp.partner_name)}</div><div class="flex items-center gap-1 flex-wrap"><span class="text-xs text-slate-500">WHT ${whtRate}%</span>${vatBadge}</div></div>
       <div class="hidden md:block flex-1 min-w-[140px]">${sliderHtml}</div>
       <div class="flex items-center gap-2 flex-shrink-0">
-        <button type="button" class="w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0 ${isLocked ? 'bg-amber-600/30 text-amber-400' : 'bg-orange-600/30 text-orange-300 hover:text-white'}" title="${isLocked ? 'ปลดล็อกเพื่อแก้ไข' : 'ยกเลิกการแก้ไขและล็อก'}" onclick="toggleAllocLock('${sp.__backendId}','${projId}',${profitBase},this)"><i data-lucide="${isLocked ? 'lock' : 'lock-open'}" class="w-3 h-3"></i></button>
-        ${!sp.partner_paid ? `<button class="w-7 h-7 rounded-lg bg-slate-700 flex items-center justify-center text-slate-500 hover:text-red-400 flex-shrink-0" onclick="removeSplitFromPie('${sp.__backendId}','${projId}',${profitBase})"><i data-lucide="x" class="w-3 h-3"></i></button>` : '<div class="w-7"></div>'}
+        <button type="button" class="w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0 ${isLocked ? 'bg-amber-600/30 text-amber-400' : 'bg-orange-600/30 text-orange-300 hover:text-white'}" title="${isLocked ? 'ปลดล็อกเพื่อแก้ไข' : 'ยกเลิกการแก้ไขและล็อก'}" ${sp.partner_paid ? 'disabled' : ''} onclick="toggleAllocLock('${sp.__backendId}','${projId}',${profitBase},this)"><i data-lucide="${isLocked ? 'lock' : 'lock-open'}" class="w-3 h-3"></i></button>
+        ${!isLocked ? `<button class="w-7 h-7 rounded-lg bg-slate-700 flex items-center justify-center text-slate-500 hover:text-red-400 flex-shrink-0" onclick="removeSplitFromPie('${sp.__backendId}','${projId}',${profitBase})"><i data-lucide="x" class="w-3 h-3"></i></button>` : '<div class="w-7"></div>'}
       </div>
     </div>
     <div class="mt-2 md:hidden">${sliderHtml}</div>
     <div class="mt-2 grid grid-cols-2 gap-2 md:grid-cols-[80px_160px_100px] md:items-start md:justify-end">
-      <div class="min-w-0"><input type="text" inputmode="decimal" id="alloc-pct-${sp.__backendId}" value="${pct}" class="w-full px-2 py-1 bg-slate-700 border border-slate-600 rounded text-xs text-white mono text-center" ${isLocked ? 'disabled' : ''} oninput="onAllocPctDraft('${sp.__backendId}',${profitBase},${whtRate},${vatEnabled},${vatRate},this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();saveAllocRow('${sp.__backendId}','${projId}',${profitBase})}"><div class="text-xs text-slate-600 text-right pr-1">% ใส่ทศนิยมได้ เช่น 0.5</div></div>
+      <div class="min-w-0"><input type="text" inputmode="decimal" id="alloc-pct-${sp.__backendId}" value="${pct}" class="w-full px-2 py-1 bg-slate-700 border border-slate-600 rounded text-xs text-white mono text-center" ${isLocked ? 'disabled' : ''} oninput="onAllocPctDraft('${sp.__backendId}',${profitBase},${whtRate},${vatEnabled},${vatRate},this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();saveAllocRow('${sp.__backendId}','${projId}',${profitBase})}"><div class="text-xs text-slate-600 text-right pr-1">${isLocked ? '% ตอนล็อก · ปัจจุบัน '+roundHU(effectiveSplitPct(sp,profitBase))+'%' : '% ใส่ทศนิยมได้ เช่น 0.5'}</div></div>
       <div class="min-w-0"><input id="alloc-gross-${sp.__backendId}" type="text" inputmode="decimal" value="${fmt(amount)}" class="w-full px-2 py-1 bg-slate-800 border border-slate-700 rounded text-xs text-white mono text-right" ${isLocked ? 'disabled' : ''} oninput="onAllocGrossDraft('${sp.__backendId}',${profitBase},${whtRate},${vatEnabled},${vatRate},this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();saveAllocRow('${sp.__backendId}','${projId}',${profitBase})}"><div class="text-xs text-slate-600 text-right pr-1">ส่วนแบ่งก่อน VAT/WHT</div></div>
       <div class="col-span-2 md:col-span-1 min-w-0 text-right"><div id="alloc-vat-${sp.__backendId}" class="text-xs mono text-sky-400">${vatEnabled ? '+' + fmt(vatAmt) + ' VAT' : ''}</div><div id="alloc-wht-${sp.__backendId}" class="text-xs mono text-amber-400">-${fmt(whtAmt)} WHT</div><div id="alloc-net-${sp.__backendId}" class="text-xs mono text-emerald-400">${fmt(netAmt)}</div><div class="text-xs text-slate-600 pr-1">สุทธิที่จ่าย</div></div>
     </div>
@@ -2522,40 +2556,18 @@ function renderAllocRow(sp, idx, profitBase, projId) {
 
 async function equalizeUnlocked(projId, profitBase) {
   const splits = getPartnerSplits(projId);
-  const locked = splits.filter(s => s.share_locked);
-  const unlocked = splits.filter(s => !s.share_locked);
-  if (unlocked.length < 2) return;
-  const lockedTotal = locked.reduce(function(s,sp){ return s + (sp.partner_share_value||0); }, 0);
-  const available = roundPct(100 - lockedTotal);
-  const equalPct = roundPct(available / unlocked.length);
-  // Build batch with equal shares, last one absorbs rounding remainder
-  const batch = unlocked.map(function(sp, i) {
-    const pct = i === unlocked.length - 1
-      ? roundPct(available - equalPct * (unlocked.length - 1))
-      : equalPct;
-    const partnerAmt = roundHU(profitBase * pct / 100);
-    const whtRate = sp.partner_wht_rate ?? 3;
-    const { vatEnabled, vatRate } = resolvePartnerVat(sp);
-    const vatAmt = vatEnabled ? roundHU(partnerAmt * vatRate / 100) : 0;
-    const whtAmt = roundHU(partnerAmt * whtRate / 100);
-    return Object.assign({}, sp, {
-      partner_share_value: pct, partner_amount: partnerAmt,
-      partner_vat_enabled: vatEnabled, partner_vat_rate: vatRate, partner_vat_amount: vatAmt,
-      partner_wht_amount: whtAmt, partner_net_amount: roundHU(partnerAmt + vatAmt - whtAmt)
-    });
-  });
-  // Optimistic local update
-  batch.forEach(function(rec) {
-    var idx = allData ? allData.findIndex(function(d){ return d.__backendId === rec.__backendId; }) : -1;
-    if (idx >= 0) allData[idx] = rec;
-  });
-  for (const rec of batch) {
-    const writer = window.dataSdk.updateLocal || window.dataSdk.update;
-    const result = await writer.call(window.dataSdk, rec);
-    if (!result || !result.isOk) { showToast('เฉลี่ยสัดส่วนไม่สำเร็จ', 'error'); return; }
+  const unlocked = splits.filter(sp=>!isFrozenSplit(sp));
+  if (unlocked.length<2) return;
+  const amounts = allocateSplitGross(unlocked,availableSplitGross(splits,profitBase),true);
+  for (let i=0;i<unlocked.length;i++) {
+    const gross=amounts[i], pct=profitBase>0?roundPct(gross/profitBase*100):0;
+    const rec=_buildSplitUpdate(unlocked[i],pct,profitBase,gross);
+    const writer=window.dataSdk.updateLocal || window.dataSdk.update;
+    const result=await writer.call(window.dataSdk,rec);
+    if (!result || !result.isOk) { showToast('เฉลี่ยสัดส่วนไม่สำเร็จ','error'); return; }
     dsrMarkManualPending(rec.__backendId);
   }
-  showToast('เฉลี่ยสัดส่วนแล้ว · ตรวจสอบแล้วกดบันทึกแต่ละรายการ');
+  showToast('เฉลี่ยเฉพาะยอดที่ยังไม่ล็อกแล้ว');
   rerenderPartnerAllocation(projId);
 }
 
@@ -2568,9 +2580,8 @@ async function addPartnerToPie(projId, profitBase) {
   const vatEnabled = partnerProfile ? !!partnerProfile.vat_enabled : false;
   const vatRate = partnerProfile ? (parseFloat(partnerProfile.vat_rate) || 7) : 7;
   const splits = getPartnerSplits(projId);
-  const usedPct = splits.reduce(function(s,sp) { return s + (sp.partner_share_value||0); }, 0);
-  const newPct = Math.max(0, roundHU(100 - usedPct));
-  const partnerAmt = roundHU(profitBase * newPct / 100);
+  const partnerAmt = Math.max(0,roundHU(profitBase-splits.reduce((sum,sp)=>sum+storedSplitGross(sp),0)));
+  const newPct = profitBase>0?roundPct(partnerAmt/profitBase*100):0;
   const vatAmt = vatEnabled ? roundHU(partnerAmt * vatRate / 100) : 0;
   const whtAmt = roundHU(partnerAmt * whtRate / 100);
   const netAmt = roundHU(partnerAmt + vatAmt - whtAmt);
@@ -2656,48 +2667,28 @@ function onAllocSlideDraft(splitId, profitBase, whtRate, vatEnabled, vatRate, va
 }
 
 async function _applyAllocChange(splitId, projId, profitBase, newPct, lockCurrent) {
-  newPct = Math.max(0, Math.min(100, roundPct(newPct)));
-  const splits = getPartnerSplits(projId);
-  const thisSp = splits.find(s => s.__backendId === dsrResolveRecordId(splitId));
-  if (!thisSp) return;
-  const lockedTotal = splits.filter(s => s.__backendId !== splitId && s.share_locked).reduce(function(sum,s) { return sum + (s.partner_share_value||0); }, 0);
-  const maxAllowed = roundPct(100 - lockedTotal);
-  if (newPct > maxAllowed) newPct = maxAllowed;
-  const unlocked = splits.filter(s => s.__backendId !== splitId && !s.share_locked);
-  const remaining = roundPct(maxAllowed - newPct);
-  // Batch all updates — save concurrently, no sequential re-renders
-  const batch = [];
-  const thisUpdate = _buildSplitUpdate(thisSp, newPct, profitBase);
-  if (lockCurrent) thisUpdate.share_locked = true;
-  batch.push(thisUpdate);
-  if (unlocked.length > 0) {
-    const totalPct = unlocked.reduce(function(sum,s) { return sum + (s.partner_share_value||0); }, 0);
-    for (let i = 0; i < unlocked.length; i++) {
-      let newU = totalPct > 0 ? roundPct(remaining * (unlocked[i].partner_share_value||0) / totalPct) : roundPct(remaining / unlocked.length);
-      if (i === unlocked.length - 1) {
-        const prev = unlocked.slice(0,i).reduce(function(s,uu) { return s + (totalPct > 0 ? roundPct(remaining*(uu.partner_share_value||0)/totalPct) : roundPct(remaining/unlocked.length)); }, 0);
-        newU = roundPct(remaining - prev);
-      }
-      if (newU < 0) newU = 0;
-      batch.push(_buildSplitUpdate(unlocked[i], newU, profitBase));
-    }
-  }
-  // Apply optimistic local update first
-  batch.forEach(function(rec) {
-    var idx = allData ? allData.findIndex(function(d){ return d.__backendId === rec.__backendId; }) : -1;
-    if (idx >= 0) allData[idx] = rec;
-  });
-  // Save sequentially so the local in-memory list cannot lose a concurrent update.
+  profitBase=calcProfitBase(projId);
+  const splits=getPartnerSplits(projId);
+  const thisSp=splits.find(s=>s.__backendId===dsrResolveRecordId(splitId));
+  if (!thisSp || isFrozenSplit(thisSp)) return {isOk:false,error:'รายการถูกล็อกแล้ว'};
+  const available=availableSplitGross(splits,profitBase);
+  const gross=Math.min(available,roundHU(Math.max(0,profitBase)*Math.max(0,Math.min(100,newPct))/100));
+  const pct=profitBase>0?roundPct(gross/profitBase*100):0;
+  const others=splits.filter(s=>s.__backendId!==thisSp.__backendId&&!isFrozenSplit(s));
+  const amounts=allocateSplitGross(others,roundHU(available-gross),false);
+  const update=_buildSplitUpdate(thisSp,pct,profitBase,gross);
+  if (lockCurrent) update.share_locked=true;
+  const batch=[update,...others.map((sp,i)=>_buildSplitUpdate(sp,profitBase>0?roundPct(amounts[i]/profitBase*100):0,profitBase,amounts[i]))];
   for (const rec of batch) {
-    const result = await window.dataSdk.update(rec);
-    if (!result || !result.isOk) return { isOk: false, error: (result && result.error) || 'บันทึกไม่สำเร็จ' };
+    const result=await window.dataSdk.update(rec);
+    if (!result || !result.isOk) return {isOk:false,error:(result&&result.error)||'บันทึกไม่สำเร็จ'};
     dsrClearManualPending(rec.__backendId);
   }
-  return { isOk: true, value: newPct };
+  return {isOk:true,value:pct};
 }
 
-function _buildSplitUpdate(sp, pct, profitBase) {
-  const partnerAmt = roundHU(profitBase * pct / 100);
+function _buildSplitUpdate(sp, pct, profitBase, grossOverride) {
+  const partnerAmt = grossOverride === undefined ? roundHU(profitBase * pct / 100) : roundHU(grossOverride);
   const whtRate = sp.partner_wht_rate ?? 3;
   const { vatEnabled, vatRate } = resolvePartnerVat(sp);
   const vatAmt = vatEnabled ? roundHU(partnerAmt * vatRate / 100) : 0;
@@ -2711,6 +2702,7 @@ function _buildSplitUpdate(sp, pct, profitBase) {
 }
 
 async function _saveSplitPct(sp, pct, profitBase) {
+  if (isFrozenSplit(sp)) return;
   await window.dataSdk.update(_buildSplitUpdate(sp, pct, profitBase));
 }
 
@@ -2746,11 +2738,11 @@ async function saveAllocRow(splitId, projId, profitBase, button) {
 
 async function toggleAllocLock(splitId, projId, profitBase, button) {
   const sp = allData.find(r => r.__backendId === dsrResolveRecordId(splitId));
-  if (!sp) return;
+  if (!sp || sp.partner_paid) return;
   if (button) button.disabled = true;
   const nextLocked = !sp.share_locked;
   const writer = window.dataSdk.updateLocal || window.dataSdk.update;
-  const result = await writer.call(window.dataSdk, Object.assign({}, sp, { share_locked: nextLocked }));
+  const result = await writer.call(window.dataSdk, Object.assign({}, sp, { share_locked: nextLocked, partner_share_value: nextLocked ? sp.partner_share_value : effectiveSplitPct(sp,calcProfitBase(projId)) }));
   if (!result || !result.isOk) {
     showToast('เปลี่ยนสถานะล็อกไม่สำเร็จ', 'error');
     if (button) button.disabled = false;
@@ -2763,7 +2755,7 @@ async function toggleAllocLock(splitId, projId, profitBase, button) {
 
 async function removeSplitFromPie(splitId, projId, profitBase) {
   const sp = allData.find(r => r.__backendId === dsrResolveRecordId(splitId));
-  if (!sp) return;
+  if (!sp || isFrozenSplit(sp)) return;
   showConfirm('ลบ ' + sp.partner_name + ' ออกจากการแบ่งกำไร?', async function() {
     const result = await window.dataSdk.delete(sp);
     if (!result || !result.isOk) { showToast('ลบไม่สำเร็จ', 'error'); return; }
